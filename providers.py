@@ -13,6 +13,12 @@ import os
 import requests
 
 TIMEOUT = (10, 120)  # (connect, read) seconds
+# Give up sooner on a stalled model when there is another one to try.
+FALLBACK_TIMEOUT = (10, 40)
+
+# Tried in order. Flash-Lite answers fastest; the main Flash model is often overloaded (503) on the free tier.
+# The "-latest" aliases never retire. A retired pinned model just returns 404 and is skipped.
+DEFAULT_GEMINI_MODELS = "gemini-flash-lite-latest,gemini-3.5-flash,gemini-flash-latest"
 
 
 class ProviderError(Exception):
@@ -114,10 +120,11 @@ class GeminiProvider:
 
     BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
-    def __init__(self):
+    def __init__(self, model, timeout=TIMEOUT):
         self.name = "gemini"
         self.api_key = os.getenv("GEMINI_API_KEY")
-        self.model = os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
+        self.model = model
+        self.timeout = timeout
         self.max_input_chars = _env_int("GEMINI_MAX_INPUT_CHARS", 600_000)
         self.supports_youtube = True
 
@@ -156,7 +163,7 @@ class GeminiProvider:
                 headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
                 json=self.to_gemini(messages, youtube_url),
                 stream=True,
-                timeout=TIMEOUT,
+                timeout=self.timeout,
             )
         except requests.RequestException as exc:
             raise ProviderError(self.name, f"network error: {exc}") from exc
@@ -183,9 +190,15 @@ class GeminiProvider:
         return generate()
 
 
+def _gemini_providers():
+    """One provider per model in GEMINI_MODEL (comma-separated), so a busy model falls back to the next."""
+    names = [m.strip() for m in (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODELS).split(",") if m.strip()]
+    return [GeminiProvider(m, TIMEOUT if m == names[-1] else FALLBACK_TIMEOUT) for m in names]
+
+
 def build_providers():
     available = {
-        "groq": OpenAICompatibleProvider(
+        "groq": [OpenAICompatibleProvider(
             name="groq",
             url="https://api.groq.com/openai/v1/chat/completions",
             key_env="GROQ_API_KEY",
@@ -194,9 +207,9 @@ def build_providers():
             max_chars_env="GROQ_MAX_INPUT_CHARS",
             # Groq's free tier allows ~8K tokens/minute, so only short pages fit.
             default_max_chars=20_000,
-        ),
-        "gemini": GeminiProvider(),
-        "openrouter": OpenAICompatibleProvider(
+        )],
+        "gemini": _gemini_providers(),
+        "openrouter": [OpenAICompatibleProvider(
             name="openrouter",
             url=os.getenv("OPENROUTER_API_URL") or "https://openrouter.ai/api/v1/chat/completions",
             key_env="OPENROUTER_API_KEY",
@@ -204,10 +217,10 @@ def build_providers():
             default_model=None,
             max_chars_env="OPENROUTER_MAX_INPUT_CHARS",
             default_max_chars=100_000,
-        ),
+        )],
     }
     order = [p.strip() for p in os.getenv("PROVIDER_ORDER", "groq,gemini,openrouter").split(",")]
-    return [available[name] for name in order if name in available]
+    return [provider for name in order for provider in available.get(name, [])]
 
 
 def stream_with_fallback(messages, youtube_url=None):
